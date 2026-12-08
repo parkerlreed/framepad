@@ -56,12 +56,13 @@ BLE (via BlueZ/bleak) and creates one virtual Xbox 360 pad through `uinput`.
 
 ```sh
 pip install -r scripts/requirements.txt   # bleak, evdev
-python3 scripts/frame_xpad.py             # needs access to /dev/uinput (group 'input')
+python3 scripts/frame_xpad.py             # re-execs under sudo (hcitool + /dev/uinput need root)
 ```
 
-It raises the BLE connection interval to 7.5 ms with `hcitool lecup` for a higher report rate (needs
-`sudo`), where available. The dongle firmware is the lower-latency, driverless option; this is the
-quick no-hardware path.
+It needs root for `/dev/uinput` and for the `hcitool` connection-interval bump — run it normally and
+it re-executes itself under `sudo` (prompting for your password), or just start it with `sudo`. The
+interval bump raises the BLE report rate where `hcitool` is available. The dongle firmware is the
+lower-latency, driverless option; this is the quick no-hardware path.
 
 ## Known limitations
 

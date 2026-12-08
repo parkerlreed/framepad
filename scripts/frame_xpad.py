@@ -10,8 +10,21 @@ connected over standard BLE, and their 0x14 input reports are merged into a sing
   (grips have no X360 equivalent -> unmapped)
 
 Put a controller in pairing mode the first time so it advertises; it reconnects after.
-Run: python3 frame_xpad.py   (needs write access to /dev/uinput; you're in group 'input')
+
+Needs root: hcitool (the LE connection-interval update) and /dev/uinput both require it. Run it as
+root, or just run it normally and it re-executes itself under sudo (prompting for your password):
+    sudo python3 frame_xpad.py      # or:  python3 frame_xpad.py
 """
+import os
+import sys
+
+if os.geteuid() != 0:
+    print("frame_xpad needs root (hcitool + /dev/uinput); re-executing under sudo...", flush=True)
+    try:
+        os.execvp("sudo", ["sudo", sys.executable, os.path.abspath(__file__), *sys.argv[1:]])
+    except FileNotFoundError:
+        sys.exit("sudo not found; run this script as root instead.")
+
 import asyncio
 import re
 import struct
@@ -96,17 +109,19 @@ def make_handler(role):
 def bump_interval(address):
     """Request the 7.5ms connection interval on the live link (HCI LE Connection Update)."""
     try:
-        con = subprocess.run(["sudo", "-n", "hcitool", "con"], capture_output=True, text=True, timeout=3).stdout
+        con = subprocess.run(["hcitool", "con"], capture_output=True, text=True, timeout=3).stdout
         m = re.search(re.escape(address) + r".*handle (\d+)", con, re.I)
         if not m:
             print(f"[{address}] interval bump: handle not found"); return
         h = m.group(1)
-        r = subprocess.run(["sudo", "-n", "hcitool", "lecup", "--handle", h,
+        r = subprocess.run(["hcitool", "lecup", "--handle", h,
                             "--min", str(FAST_INTERVAL), "--max", str(FAST_INTERVAL),
                             "--latency", "0", "--timeout", "200"],
                            capture_output=True, text=True, timeout=3)
         print(f"[{address}] interval -> 7.5ms (handle {h}): "
-              + ("ok" if r.returncode == 0 else (r.stderr.strip() or "failed; need sudo/NOPASSWD")))
+              + ("ok" if r.returncode == 0 else (r.stderr.strip() or "failed")))
+    except FileNotFoundError:
+        print(f"[{address}] interval bump skipped: hcitool not installed")
     except Exception as ex:
         print(f"[{address}] interval bump error: {ex}")
 
