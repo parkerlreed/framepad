@@ -48,6 +48,21 @@ double-tap-equivalent automatically over the serial port.
 Hold **both controllers' Steam buttons for ~2 seconds** to reboot the dongle into the UF2
 bootloader. (A hardware double-tap of RESET always works too.)
 
+## Without the dongle — direct BLE on Linux
+
+If you just want to use the controllers from a Linux PC and don't need the dongle,
+`scripts/frame_xpad.py` does the same merge in userspace: it connects to both controllers over normal
+BLE (via BlueZ/bleak) and creates one virtual Xbox 360 pad through `uinput`.
+
+```sh
+pip install -r scripts/requirements.txt   # bleak, evdev
+python3 scripts/frame_xpad.py             # needs access to /dev/uinput (group 'input')
+```
+
+It raises the BLE connection interval to 7.5 ms with `hcitool lecup` for a higher report rate (needs
+`sudo`), where available. The dongle firmware is the lower-latency, driverless option; this is the
+quick no-hardware path.
+
 ## Known limitations
 
 - **No pairing persistence yet.** The controllers reject standard BLE bonding (SMP "Pairing Not
