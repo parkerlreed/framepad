@@ -1,0 +1,7 @@
+# Zephyr/CMake build output
+build/
+# prebuilt images are published as GitHub Release assets, not committed
+*.uf2
+*.hex
+*.bin
+*.elf
