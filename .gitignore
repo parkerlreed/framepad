@@ -5,3 +5,6 @@ build/
 *.hex
 *.bin
 *.elf
+# python bytecode
+__pycache__/
+*.pyc

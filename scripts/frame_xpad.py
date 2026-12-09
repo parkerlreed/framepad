@@ -50,6 +50,10 @@ FAST_INTERVAL = 6  # 6 * 1.25ms = 7.5ms (BLE minimum). hcitool is gone from mode
 CHAR = "d3d46a35-4394-e9aa-5a43-e7921120aaed"
 VALVE_CID = 1373  # 0x055D
 
+# runtime state for the one-shot rate test (runs once both controllers are connected)
+report_count = {"L": 0, "R": 0}
+connected = set()
+
 # ---- virtual Xbox 360 pad ----
 I16 = AbsInfo(0, -32768, 32767, 16, 128, 0)   # value,min,max,fuzz,flat,res
 TRG = AbsInfo(0, 0, 255, 0, 0, 0)
@@ -70,6 +74,7 @@ def s16(p, o):
 
 def apply_report(role, p):
     """p = 8-byte 0x14 input-state payload. role 'L' or 'R'. Emit the mapped X360 events."""
+    report_count[role] = report_count.get(role, 0) + 1
     b0, b1 = p[0], p[1]
     sx, sy = s16(p, 2), -s16(p, 4)   # negate Y for X360 (up = negative)
     trig = p[7]
@@ -178,12 +183,27 @@ async def hold(dev, role):
         async with BleakClient(dev, timeout=20.0) as c:
             print(f"[{role}] connected {dev.address}")
             await c.start_notify(CHAR, make_handler(role))
+            connected.add(role)
             while c.is_connected:
                 await asyncio.sleep(0.5)
     except Exception as ex:
         print(f"[{role}] {dev.address} dropped: {ex}")
     finally:
+        connected.discard(role)
         print(f"[{role}] disconnected {dev.address}")
+
+
+async def rate_test(seconds=6):
+    """Once both controllers are up, count input reports for a few seconds and print the rate."""
+    print(f"[rate test] both controllers connected -- counting input reports for {seconds}s...")
+    start = dict(report_count)
+    await asyncio.sleep(seconds)
+    total = 0
+    for role in ("L", "R"):
+        n = report_count.get(role, 0) - start.get(role, 0)
+        total += n
+        print(f"[rate test]   {role}: {n} reports -> {n / seconds:.0f} Hz")
+    print(f"[rate test]   combined: {total} reports -> {total / seconds:.0f} Hz")
 
 
 async def main():
@@ -207,9 +227,13 @@ async def main():
             set_conn_param(d.address, at, index=idx)   # per-device fast interval, before connecting
             busy[d.address] = asyncio.create_task(hold(d, r))
 
+    tested = False
     async with BleakScanner(cb):
         while True:
             await asyncio.sleep(1.0)
+            if not tested and {"L", "R"} <= connected:
+                tested = True
+                asyncio.create_task(rate_test())
 
 
 if __name__ == "__main__":
