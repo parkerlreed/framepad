@@ -20,8 +20,20 @@ import sys
 
 if os.geteuid() != 0:
     print("frame_xpad needs root (/dev/uinput + LE conn-param); re-executing under sudo...", flush=True)
+    # bleak/evdev are often installed in the invoking user's site-packages (~/.local), which the
+    # root interpreter ignores — carry those paths across so the imports below resolve under sudo.
+    import site
+    paths = [site.getusersitepackages()]
     try:
-        os.execvp("sudo", ["sudo", sys.executable, os.path.abspath(__file__), *sys.argv[1:]])
+        paths += site.getsitepackages()
+    except Exception:
+        pass
+    if os.environ.get("PYTHONPATH"):
+        paths.append(os.environ["PYTHONPATH"])
+    pythonpath = os.pathsep.join(p for p in paths if p)
+    try:
+        os.execvp("sudo", ["sudo", "env", f"PYTHONPATH={pythonpath}",
+                           sys.executable, os.path.abspath(__file__), *sys.argv[1:]])
     except FileNotFoundError:
         sys.exit("sudo not found; run this script as root instead.")
 
