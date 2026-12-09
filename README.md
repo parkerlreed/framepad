@@ -59,10 +59,12 @@ pip install -r scripts/requirements.txt   # bleak, evdev
 python3 scripts/frame_xpad.py             # re-execs under sudo (hcitool + /dev/uinput need root)
 ```
 
-It needs root for `/dev/uinput` and for the `hcitool` connection-interval bump — run it normally and
-it re-executes itself under `sudo` (prompting for your password), or just start it with `sudo`. The
-interval bump raises the BLE report rate where `hcitool` is available. The dongle firmware is the
-lower-latency, driverless option; this is the quick no-hardware path.
+It needs root for `/dev/uinput` and for the BLE connection-interval tuning — run it normally and it
+re-executes itself under `sudo` (prompting for your password), or just start it with `sudo`. For a
+higher report rate it sets each controller's LE connection parameters **per device** via the BlueZ
+kernel MGMT API (`Load Connection Parameters`, the path `btmgmt` uses — `hcitool` is gone from modern
+BlueZ), degrading to a no-op without `CAP_NET_ADMIN`. The dongle firmware is the lower-latency,
+driverless option; this is the quick no-hardware path.
 
 ## Known limitations
 

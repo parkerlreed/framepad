@@ -11,7 +11,7 @@ connected over standard BLE, and their 0x14 input reports are merged into a sing
 
 Put a controller in pairing mode the first time so it advertises; it reconnects after.
 
-Needs root: hcitool (the LE connection-interval update) and /dev/uinput both require it. Run it as
+Needs root: /dev/uinput and the MGMT connection-parameter socket both require it. Run it as
 root, or just run it normally and it re-executes itself under sudo (prompting for your password):
     sudo python3 frame_xpad.py      # or:  python3 frame_xpad.py
 """
@@ -19,22 +19,21 @@ import os
 import sys
 
 if os.geteuid() != 0:
-    print("frame_xpad needs root (hcitool + /dev/uinput); re-executing under sudo...", flush=True)
+    print("frame_xpad needs root (/dev/uinput + LE conn-param); re-executing under sudo...", flush=True)
     try:
         os.execvp("sudo", ["sudo", sys.executable, os.path.abspath(__file__), *sys.argv[1:]])
     except FileNotFoundError:
         sys.exit("sudo not found; run this script as root instead.")
 
 import asyncio
-import re
+import socket
 import struct
-import subprocess
 
 from bleak import BleakClient, BleakScanner
 from evdev import UInput, AbsInfo, ecodes as e
 
-FAST_INTERVAL = 6  # 6 * 1.25ms = 7.5ms (BLE minimum). bleak/BlueZ has no conn-param API, so we
-                   # issue the HCI LE Connection Update via hcitool after connecting (needs root).
+FAST_INTERVAL = 6  # 6 * 1.25ms = 7.5ms (BLE minimum). hcitool is gone from modern BlueZ, so we set
+                   # the interval PER DEVICE through the kernel MGMT API (see set_conn_param below).
 
 CHAR = "d3d46a35-4394-e9aa-5a43-e7921120aaed"
 VALVE_CID = 1373  # 0x055D
@@ -106,24 +105,60 @@ def make_handler(role):
     return on_notify
 
 
-def bump_interval(address):
-    """Request the 7.5ms connection interval on the live link (HCI LE Connection Update)."""
+# --- per-device LE connection parameters via the BlueZ kernel MGMT API ---
+# BlueZ exposes no D-Bus API for connection parameters and Bleak won't call MGMT directly, so set
+# them ourselves through the management socket (the same path btmgmt uses). Keyed on the device
+# address, so only the Frame controllers are retuned, not the whole adapter. See habluetooth#338.
+HCI_DEV_NONE = 0xFFFF
+HCI_CHANNEL_CONTROL = 3
+MGMT_OP_LOAD_CONN_PARAM = 0x0035
+MGMT_LE_PUBLIC, MGMT_LE_RANDOM = 1, 2
+
+_conn_params = {}  # address -> (addr_type, bdaddr_le); LOAD replaces the whole list, so keep them all
+
+
+def _dev_info(d):
+    """(addr_type, hci_index) for a bleak BLEDevice on the BlueZ backend, with safe fallbacks."""
+    at, idx = MGMT_LE_RANDOM, 0
+    details = getattr(d, "details", None)
+    if isinstance(details, dict):
+        if details.get("props", {}).get("AddressType") == "public":
+            at = MGMT_LE_PUBLIC
+        path = details.get("path", "")
+        if "/hci" in path:
+            try:
+                idx = int(path.split("/hci", 1)[1].split("/", 1)[0])
+            except ValueError:
+                idx = 0
+    return at, idx
+
+
+def set_conn_param(address, addr_type, index=0, interval=FAST_INTERVAL, latency=0, timeout=200):
+    """Load this device's preferred LE connection parameters via MGMT (Load Connection Parameters,
+    0x0035) so the next connection to it uses `interval` (units of 1.25 ms). Call it BEFORE connecting
+    — the kernel uses the stored params for the connection. LOAD replaces the full list, so we
+    remember every device and resend them all. No-op without root / CAP_NET_ADMIN."""
+    _conn_params[address] = (addr_type, bytes(int(x, 16) for x in reversed(address.split(":"))))
+    entries = b"".join(
+        ba + struct.pack("<BHHHH", at, interval, interval, latency, timeout)
+        for at, ba in _conn_params.values()
+    )
+    payload = struct.pack("<H", len(_conn_params)) + entries
+    pkt = struct.pack("<HHH", MGMT_OP_LOAD_CONN_PARAM, index, len(payload)) + payload
     try:
-        con = subprocess.run(["hcitool", "con"], capture_output=True, text=True, timeout=3).stdout
-        m = re.search(re.escape(address) + r".*handle (\d+)", con, re.I)
-        if not m:
-            print(f"[{address}] interval bump: handle not found"); return
-        h = m.group(1)
-        r = subprocess.run(["hcitool", "lecup", "--handle", h,
-                            "--min", str(FAST_INTERVAL), "--max", str(FAST_INTERVAL),
-                            "--latency", "0", "--timeout", "200"],
-                           capture_output=True, text=True, timeout=3)
-        print(f"[{address}] interval -> 7.5ms (handle {h}): "
-              + ("ok" if r.returncode == 0 else (r.stderr.strip() or "failed")))
-    except FileNotFoundError:
-        print(f"[{address}] interval bump skipped: hcitool not installed")
-    except Exception as ex:
-        print(f"[{address}] interval bump error: {ex}")
+        s = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_RAW, socket.BTPROTO_HCI)
+        try:
+            s.settimeout(2.0)
+            s.bind((HCI_DEV_NONE, HCI_CHANNEL_CONTROL))
+            s.send(pkt)
+            s.recv(64)  # command-complete event; ignored
+        finally:
+            s.close()
+        print(f"[{address}] conn-param -> {interval * 1.25:.2f} ms (mgmt hci{index})")
+    except PermissionError:
+        print(f"[{address}] conn-param: no mgmt access (need root/CAP_NET_ADMIN)")
+    except OSError as ex:
+        print(f"[{address}] conn-param: {ex}")
 
 
 async def hold(dev, role):
@@ -131,8 +166,6 @@ async def hold(dev, role):
         async with BleakClient(dev, timeout=20.0) as c:
             print(f"[{role}] connected {dev.address}")
             await c.start_notify(CHAR, make_handler(role))
-            await asyncio.sleep(0.3)
-            bump_interval(dev.address)   # raise the report rate from ~26Hz to ~110Hz
             while c.is_connected:
                 await asyncio.sleep(0.5)
     except Exception as ex:
@@ -144,6 +177,7 @@ async def hold(dev, role):
 async def main():
     print("Frame -> Xbox 360 pad bridge. Put controllers in pairing mode (first time).")
     print("virtual pad:", ui.device.path)
+
     busy = {}  # address -> task
     def role_of(adv):
         m = adv.manufacturer_data.get(VALVE_CID)
@@ -157,6 +191,8 @@ async def main():
             return
         r = role_of(adv)
         if r and (d.address not in busy or busy[d.address].done()):
+            at, idx = _dev_info(d)
+            set_conn_param(d.address, at, index=idx)   # per-device fast interval, before connecting
             busy[d.address] = asyncio.create_task(hold(d, r))
 
     async with BleakScanner(cb):
