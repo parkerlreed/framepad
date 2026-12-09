@@ -38,6 +38,8 @@ if os.geteuid() != 0:
         sys.exit("sudo not found; run this script as root instead.")
 
 import asyncio
+import ctypes
+import errno
 import socket
 import struct
 
@@ -46,6 +48,11 @@ from evdev import UInput, AbsInfo, ecodes as e
 
 FAST_INTERVAL = 6  # 6 * 1.25ms = 7.5ms (BLE minimum). hcitool is gone from modern BlueZ, so we set
                    # the interval PER DEVICE through the kernel MGMT API (see set_conn_param below).
+
+# Give the two controllers DIFFERENT intervals so their connection-event phases drift past each other
+# instead of locking: a single host adapter can't service two same-interval LE links without starving
+# one (we saw 120/45 Hz). Units of 1.25 ms: 6 = 7.5 ms (~133 Hz cap), 7 = 8.75 ms (~114 Hz cap).
+ROLE_INTERVAL = {"R": 6, "L": 7}
 
 CHAR = "d3d46a35-4394-e9aa-5a43-e7921120aaed"
 VALVE_CID = 1373  # 0x055D
@@ -131,7 +138,23 @@ HCI_CHANNEL_CONTROL = 3
 MGMT_OP_LOAD_CONN_PARAM = 0x0035
 MGMT_LE_PUBLIC, MGMT_LE_RANDOM = 1, 2
 
-_conn_params = {}  # address -> (addr_type, bdaddr_le); LOAD replaces the whole list, so keep them all
+_conn_params = {}  # address -> (addr_type, bdaddr_le, interval, latency, timeout); LOAD replaces all
+
+
+def _mgmt_socket():
+    """Open the BlueZ management socket bound to HCI_CHANNEL_CONTROL. Bind via a raw sockaddr_hci
+    with ctypes: Python's socket.bind() tuple form for AF_BLUETOOTH/HCI varies across versions and
+    can't reliably select a channel (older CPython parses only the device id and defaults to RAW)."""
+    s = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_RAW, socket.BTPROTO_HCI)
+    s.settimeout(2.0)
+    # struct sockaddr_hci { __u16 hci_family; __u16 hci_dev; __u16 hci_channel; }
+    addr = struct.pack("HHH", socket.AF_BLUETOOTH, HCI_DEV_NONE, HCI_CHANNEL_CONTROL)
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.bind(s.fileno(), addr, len(addr)) != 0:
+        err = ctypes.get_errno()
+        s.close()
+        raise OSError(err, os.strerror(err))
+    return s
 
 
 def _dev_info(d):
@@ -155,27 +178,27 @@ def set_conn_param(address, addr_type, index=0, interval=FAST_INTERVAL, latency=
     0x0035) so the next connection to it uses `interval` (units of 1.25 ms). Call it BEFORE connecting
     — the kernel uses the stored params for the connection. LOAD replaces the full list, so we
     remember every device and resend them all. No-op without root / CAP_NET_ADMIN."""
-    _conn_params[address] = (addr_type, bytes(int(x, 16) for x in reversed(address.split(":"))))
+    bdaddr = bytes(int(x, 16) for x in reversed(address.split(":")))
+    _conn_params[address] = (addr_type, bdaddr, interval, latency, timeout)
     entries = b"".join(
-        ba + struct.pack("<BHHHH", at, interval, interval, latency, timeout)
-        for at, ba in _conn_params.values()
+        ba + struct.pack("<BHHHH", at, itv, itv, lat, to)
+        for at, ba, itv, lat, to in _conn_params.values()
     )
     payload = struct.pack("<H", len(_conn_params)) + entries
     pkt = struct.pack("<HHH", MGMT_OP_LOAD_CONN_PARAM, index, len(payload)) + payload
     try:
-        s = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_RAW, socket.BTPROTO_HCI)
+        s = _mgmt_socket()
         try:
-            s.settimeout(2.0)
-            s.bind((HCI_DEV_NONE, HCI_CHANNEL_CONTROL))
             s.send(pkt)
             s.recv(64)  # command-complete event; ignored
         finally:
             s.close()
         print(f"[{address}] conn-param -> {interval * 1.25:.2f} ms (mgmt hci{index})")
-    except PermissionError:
-        print(f"[{address}] conn-param: no mgmt access (need root/CAP_NET_ADMIN)")
     except OSError as ex:
-        print(f"[{address}] conn-param: {ex}")
+        if ex.errno in (errno.EPERM, errno.EACCES):
+            print(f"[{address}] conn-param: no mgmt access (need root/CAP_NET_ADMIN)")
+        else:
+            print(f"[{address}] conn-param: {ex}")
 
 
 async def hold(dev, role):
@@ -224,7 +247,7 @@ async def main():
         r = role_of(adv)
         if r and (d.address not in busy or busy[d.address].done()):
             at, idx = _dev_info(d)
-            set_conn_param(d.address, at, index=idx)   # per-device fast interval, before connecting
+            set_conn_param(d.address, at, index=idx, interval=ROLE_INTERVAL.get(r, FAST_INTERVAL))
             busy[d.address] = asyncio.create_task(hold(d, r))
 
     tested = False
