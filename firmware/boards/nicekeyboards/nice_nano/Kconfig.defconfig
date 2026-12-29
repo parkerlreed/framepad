@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: MIT
+
+if BOARD_NICE_NANO
+
+config BT_CTLR
+	default BT
+
+endif # BOARD_NICE_NANO

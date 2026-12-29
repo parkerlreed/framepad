@@ -82,7 +82,7 @@ vendored under `firmware/boards/` (derived from ZMK) so no extra board support i
 
 ```sh
 # with an NCS v2.9.3 west workspace + toolchain available:
-west build --no-sysbuild -s firmware -b nice_nano_v2 -d firmware/build -p always \
+west build --no-sysbuild -s firmware -b nice_nano -d firmware/build -p always \
   -S cdc-acm-console -- \
   -DBOARD_ROOT=$PWD/firmware \
   -DCONFIG_USB_DEVICE_PID=0x028E '-DCONFIG_USB_DEVICE_PRODUCT="Controller"'
