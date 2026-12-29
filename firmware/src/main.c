@@ -3,7 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * framepad — host both Steam Frame controllers on a nice!nano (nRF52840) and present them to USB
- * as a single Xbox 360 wired controller (XInput), plus a CDC console.
+ * as a single gamepad: an Xbox 360 wired controller, or an SInput pad with the grips as paddles.
+ * Hold View + Menu ~2 s to swap. The USB side lives in usb_pad.c, the report layouts in pad_reports.h.
  *
  * Reverse-engineered BLE protocol (see docs/PROTOCOL.md):
  *   - Controllers advertise name "Frame Controller", Valve service 75c276c3-..., mfr company
@@ -16,6 +17,7 @@
  */
 #include <zephyr/kernel.h>
 #include <string.h>
+#include <zephyr/bluetooth/addr.h>
 #include <zephyr/bluetooth/bluetooth.h>
 #include <zephyr/bluetooth/conn.h>
 #include <zephyr/bluetooth/gatt.h>
@@ -25,11 +27,13 @@
 #include <bluetooth/scan.h>
 #include <bluetooth/gatt_dm.h>
 #include <bluetooth/hci_vs_sdc.h>
-#include <zephyr/usb/usb_device.h>
+#include <zephyr/drivers/gpio.h>
 #include <zephyr/drivers/uart.h>
+#include <zephyr/fs/nvs.h>
+#include <zephyr/storage/flash_map.h>
 #include <zephyr/sys/reboot.h>
-#include <zephyr/sys/byteorder.h>
 #include <hal/nrf_power.h>
+#include "usb_pad.h"
 
 LOG_MODULE_REGISTER(frame_central, LOG_LEVEL_INF);
 
@@ -59,101 +63,10 @@ struct ctrl {
 static struct ctrl ctrls[CONFIG_BT_MAX_CONN];
 static char pending_role = '?';   /* set at scan-match, consumed at connect (one at a time) */
 
-/* ---- combined pad state ----
- * Both controllers merge into ONE Xbox-360 pad (mapping mirrors frame_xpad.py): left controller
- * drives the left stick / D-pad / LT / LB / L3 / View, right controller the right stick / A-B-X-Y /
- * RT / RB / R3 / Menu; Steam is a shared Guide. Each controller's last input half is kept separately
- * so a drop on one doesn't clear the other; the sender thread rebuilds the report from both. */
-struct half {
-	int16_t sx, sy;   /* raw stick (XInput: right = +X, up = +Y) */
-	uint8_t trig;     /* analog trigger 0..255 */
-	uint8_t b0, b1;   /* raw 0x14 button bytes */
-	bool present;
-};
-static struct half half_l, half_r;
-
-/* ---- XInput (Xbox 360 wired controller) USB vendor class ----
- * Interface 0 of a real wired pad: vendor class FF / sub 0x5D / proto 0x01, with the Microsoft
- * class-specific descriptor (type 0x21) and an interrupt IN (20-byte reports) + interrupt OUT
- * (rumble). Linux xpad / Steam Input bind on this interface + VID:PID 045E:028E regardless of the
- * CDC console interfaces also present. Descriptor bytes per partsnotincluded.com and the real pad. */
-#define XI_IN_EP_ADDR  0x81
-#define XI_OUT_EP_ADDR 0x02
-
-struct xinput_desc {
-	struct usb_if_descriptor if0;
-	uint8_t if0_class[17];
-	struct usb_ep_descriptor in_ep;
-	struct usb_ep_descriptor out_ep;
-} __packed;
-
-USBD_CLASS_DESCR_DEFINE(primary, 0) struct xinput_desc xinput_cfg = {
-	.if0 = {
-		.bLength = sizeof(struct usb_if_descriptor),
-		.bDescriptorType = USB_DESC_INTERFACE,
-		.bInterfaceNumber = 0,
-		.bAlternateSetting = 0,
-		.bNumEndpoints = 2,
-		.bInterfaceClass = 0xFF,
-		.bInterfaceSubClass = 0x5D,
-		.bInterfaceProtocol = 0x01,
-		.iInterface = 0,
-	},
-	.if0_class = { 0x11, 0x21, 0x00, 0x01, 0x01, 0x25, 0x81, 0x14, 0x00,
-		       0x00, 0x00, 0x00, 0x13, 0x02, 0x08, 0x00, 0x00 },
-	.in_ep = {
-		.bLength = sizeof(struct usb_ep_descriptor),
-		.bDescriptorType = USB_DESC_ENDPOINT,
-		.bEndpointAddress = XI_IN_EP_ADDR,
-		.bmAttributes = USB_DC_EP_INTERRUPT,
-		.wMaxPacketSize = sys_cpu_to_le16(32),
-		.bInterval = 4,
-	},
-	.out_ep = {
-		.bLength = sizeof(struct usb_ep_descriptor),
-		.bDescriptorType = USB_DESC_ENDPOINT,
-		.bEndpointAddress = XI_OUT_EP_ADDR,
-		.bmAttributes = USB_DC_EP_INTERRUPT,
-		.wMaxPacketSize = sys_cpu_to_le16(32),
-		.bInterval = 8,
-	},
-};
-
-static void xi_out_cb(uint8_t ep, enum usb_dc_ep_cb_status_code s)
-{
-	uint8_t buf[32];
-	uint32_t n = 0;
-	usb_read(ep, NULL, 0, &n);   /* drain rumble/LED packets; not acted on */
-	if (n) {
-		usb_read(ep, buf, MIN(n, sizeof(buf)), NULL);
-	}
-}
-static void xi_in_cb(uint8_t ep, enum usb_dc_ep_cb_status_code s) { ARG_UNUSED(ep); }
-
-static struct usb_ep_cfg_data xi_ep[] = {
-	{ .ep_cb = xi_in_cb,  .ep_addr = XI_IN_EP_ADDR },
-	{ .ep_cb = xi_out_cb, .ep_addr = XI_OUT_EP_ADDR },
-};
-
-static void xi_if_config(struct usb_desc_header *head, uint8_t bInterfaceNumber)
-{
-	ARG_UNUSED(head);
-	xinput_cfg.if0.bInterfaceNumber = bInterfaceNumber;
-}
-
-USBD_DEFINE_CFG_DATA(xinput_config) = {
-	.usb_device_description = NULL,
-	.interface_config = xi_if_config,
-	.interface_descriptor = &xinput_cfg.if0,
-	.cb_usb_status = NULL,
-	.interface = {
-		.class_handler = NULL,
-		.custom_handler = NULL,
-		.vendor_handler = NULL,
-	},
-	.num_endpoints = ARRAY_SIZE(xi_ep),
-	.endpoint = xi_ep,
-};
+/* Latest input from both controllers. Each half is kept separately so a drop on one doesn't clear the
+ * other. Written from the BLE RX callback, copied by the pad thread. */
+static struct pad pad;
+static struct k_spinlock pad_lock;
 
 static struct ctrl *ctrl_for(struct bt_conn *conn)
 {
@@ -166,16 +79,9 @@ static struct ctrl *ctrl_for(struct bt_conn *conn)
 }
 
 /* ---- report parsing ---- */
-static inline int32_t i24(const uint8_t *p)
+static struct half *half_for(const struct ctrl *c)
 {
-	int32_t v = p[0] | p[1] << 8 | p[2] << 16;
-	return (v & 0x800000) ? v - 0x1000000 : v;
-}
-
-static inline int16_t s16(const uint8_t *p, int o)
-{
-	uint16_t v = p[o] | (p[o + 1] << 8);
-	return (int16_t)v;
+	return (c->role == 'L') ? &pad.l : (c->role == 'R') ? &pad.r : NULL;
 }
 
 static void on_input(struct ctrl *c, const uint8_t *p) /* 0x14, 8 bytes */
@@ -184,16 +90,12 @@ static void on_input(struct ctrl *c, const uint8_t *p) /* 0x14, 8 bytes */
 	 * logging floods USB-CDC and stalls the BLE RX callback. */
 	c->last_buttons = p[0] | (p[1] << 8);
 
-	struct half *h = (c->role == 'L') ? &half_l : (c->role == 'R') ? &half_r : NULL;
-	if (!h) {
-		return;
+	struct half *h = half_for(c);
+	if (h) {
+		k_spinlock_key_t key = k_spin_lock(&pad_lock);
+		half_parse(h, p);
+		k_spin_unlock(&pad_lock, key);
 	}
-	h->b0 = p[0];
-	h->b1 = p[1];
-	h->sx = s16(p, 2);
-	h->sy = s16(p, 4);   /* raw; XInput Y is positive-up */
-	h->trig = p[7];
-	h->present = true;
 }
 
 static void on_imu(struct ctrl *c, const uint8_t *p) /* 0x1e, 22 bytes */
@@ -316,10 +218,11 @@ static void disconnected(struct bt_conn *conn, uint8_t reason)
 	struct ctrl *c = ctrl_for(conn);
 	LOG_INF("disconnected 0x%02x", reason);
 	if (c) {
-		if (c->role == 'L') {
-			half_l.present = false;
-		} else if (c->role == 'R') {
-			half_r.present = false;
+		struct half *h = half_for(c);
+		if (h) {
+			k_spinlock_key_t key = k_spin_lock(&pad_lock);
+			half_clear(h);
+			k_spin_unlock(&pad_lock, key);
 		}
 		bt_conn_unref(c->conn);
 		c->conn = NULL;
@@ -365,8 +268,10 @@ static void scan_filter_match(struct bt_scan_device_info *dev, struct bt_scan_fi
 {
 	char role = '?';
 	bt_data_parse(dev->adv_data, mfr_cb, &role);
+	char addr[BT_ADDR_LE_STR_LEN];
+	bt_addr_le_to_str(dev->recv_info->addr, addr, sizeof(addr));
 	pending_role = role;   /* consumed in connected() */
-	LOG_INF("match %s role %c", bt_addr_le_str(dev->recv_info->addr), role);
+	LOG_INF("match %s role %c", addr, role);
 }
 
 BT_SCAN_CB_INIT(scan_cb, scan_filter_match, NULL, NULL, NULL);
@@ -402,74 +307,82 @@ static void dfu_watch(void *a, void *b, void *c)
 }
 K_THREAD_DEFINE(dfu_tid, 768, dfu_watch, NULL, NULL, NULL, 10, 0, 2000);
 
-/* Build the 20-byte Xbox-360 wired input report from both controller halves.
- * byte0=0x00 type, byte1=0x14 len, byte2/3 = button bitfields, 4=LT, 5=RT, 6..13 = LX/LY/RX/RY
- * (int16 LE), 14..19 reserved. Bitfields per partsnotincluded.com. */
-static void build_xinput_report(uint8_t *r)
-{
-	memset(r, 0, 20);
-	r[1] = 0x14;
-	uint8_t b1 = 0, b2 = 0;
+/* ---- mode memory + LED ---- */
+#define NVS_ID_MODE 1
+static struct nvs_fs nvs;
+static bool nvs_ok;
 
-	if (half_l.present) {
-		uint8_t b0 = half_l.b0;
-		if (b0 & 0x08) b1 |= 0x01;   /* D-pad up */
-		if (b0 & 0x01) b1 |= 0x02;   /* D-pad down */
-		if (b0 & 0x04) b1 |= 0x04;   /* D-pad left */
-		if (b0 & 0x02) b1 |= 0x08;   /* D-pad right */
-		if (half_l.b1 & 0x02) b1 |= 0x20;   /* Back (View) */
-		if (b0 & 0x40) b1 |= 0x40;   /* L3 */
-		if (b0 & 0x20) b2 |= 0x01;   /* LB */
-		if (half_l.b1 & 0x01) b2 |= 0x04;   /* Guide (Steam) */
-		r[4] = half_l.trig;
-		sys_put_le16((uint16_t)half_l.sx, &r[6]);
-		sys_put_le16((uint16_t)half_l.sy, &r[8]);
+static enum usb_mode mode_load(void)
+{
+	const struct flash_area *fa;
+	uint8_t m = MODE_XBOX;
+
+	if (flash_area_open(FIXED_PARTITION_ID(storage_partition), &fa)) {
+		return MODE_XBOX;
 	}
-	if (half_r.present) {
-		uint8_t b0 = half_r.b0;
-		if (half_r.b1 & 0x02) b1 |= 0x10;   /* Start (Menu) */
-		if (b0 & 0x40) b1 |= 0x80;   /* R3 */
-		if (b0 & 0x20) b2 |= 0x02;   /* RB */
-		if (half_r.b1 & 0x01) b2 |= 0x04;   /* Guide (Steam) */
-		if (b0 & 0x01) b2 |= 0x10;   /* A */
-		if (b0 & 0x02) b2 |= 0x20;   /* B */
-		if (b0 & 0x04) b2 |= 0x40;   /* X */
-		if (b0 & 0x08) b2 |= 0x80;   /* Y */
-		r[5] = half_r.trig;
-		sys_put_le16((uint16_t)half_r.sx, &r[10]);
-		sys_put_le16((uint16_t)half_r.sy, &r[12]);
+	nvs.flash_device = fa->fa_dev;
+	nvs.offset = fa->fa_off;
+	nvs.sector_size = 4096;
+	nvs.sector_count = 3;
+	int err = nvs_mount(&nvs);
+	if (err) {   /* leftovers from other firmware (e.g. ZMK): wipe the partition once */
+		err = flash_area_flatten(fa, 0, fa->fa_size);
+		err = err ? err : nvs_mount(&nvs);
 	}
-	r[2] = b1;
-	r[3] = b2;
+	flash_area_close(fa);
+	nvs_ok = err == 0;
+	if (!nvs_ok || nvs_read(&nvs, NVS_ID_MODE, &m, sizeof(m)) != sizeof(m) || m >= MODE_COUNT) {
+		return MODE_XBOX;
+	}
+	return m;
 }
 
-/* Stream the merged pad at ~250 Hz over the XInput interrupt IN endpoint. Decoupled from the BLE RX
- * callback so parsing stays fast; the host sees a steady pad even between controller reports.
- * Reflash with no host tool: hold BOTH controllers' Steam buttons ~2 s to reboot to the UF2
- * bootloader (hardware double-tap-reset also works any time). */
-static void xinput_thread(void *a, void *b, void *c)
-{
-	uint8_t r[20];
-	int both_guide_ticks = 0;
-	while (1) {
-		k_msleep(4);
+static const struct gpio_dt_spec led = GPIO_DT_SPEC_GET(DT_NODELABEL(blue_led), gpios);
 
-		bool lg = half_l.present && (half_l.b1 & 0x01);
-		bool rg = half_r.present && (half_r.b1 & 0x01);
-		if (lg && rg) {
-			if (++both_guide_ticks > 500) {   /* ~2 s */
-				nrf_power_gpregret_set(NRF_POWER, 0, 0x57);
-				sys_reboot(SYS_REBOOT_COLD);
-			}
-		} else {
-			both_guide_ticks = 0;
+static void led_show(enum usb_mode m) { gpio_pin_set_dt(&led, m == MODE_SINPUT); }
+
+/* Stream the merged pad at ~250 Hz. Decoupled from the BLE RX callback so parsing stays fast; the
+ * host sees a steady pad even between controller reports. Also watches the held-button combos:
+ *   both Steam buttons ~2 s -> UF2 bootloader (hardware double-tap-reset also works any time)
+ *   View + Menu ~2 s        -> swap Xbox 360 <-> SInput */
+#define TICK_MS 4
+#define HOLD_TICKS (2000 / TICK_MS)
+static void pad_thread(void *a, void *b, void *c)
+{
+	int boot_ticks = 0, swap_ticks = 0;
+
+	while (1) {
+		k_msleep(TICK_MS);
+
+		k_spinlock_key_t key = k_spin_lock(&pad_lock);
+		struct pad now = pad;
+		k_spin_unlock(&pad_lock, key);
+
+		boot_ticks = pad_combo_bootloader(&now) ? boot_ticks + 1 : 0;
+		if (boot_ticks > HOLD_TICKS) {
+			nrf_power_gpregret_set(NRF_POWER, 0, 0x57);
+			sys_reboot(SYS_REBOOT_COLD);
 		}
 
-		build_xinput_report(r);
-		usb_write(xi_ep[0].ep_addr, r, sizeof(r), NULL);   /* -EAGAIN until configured: ignored */
+		/* Fires once per hold: the count runs on past HOLD_TICKS until the buttons are let go. */
+		swap_ticks = pad_combo_swap(&now) ? MIN(swap_ticks + 1, HOLD_TICKS + 1) : 0;
+		if (swap_ticks == HOLD_TICKS) {
+			uint8_t m = usb_pad_mode() == MODE_XBOX ? MODE_SINPUT : MODE_XBOX;
+
+			usb_pad_set_mode(m);
+			led_show(m);
+			LOG_INF("USB mode -> %s", m == MODE_SINPUT ? "SInput" : "Xbox 360");
+			if (nvs_ok) {
+				nvs_write(&nvs, NVS_ID_MODE, &m, sizeof(m));
+			}
+		}
+
+		pad_mask_combo(&now);
+		usb_pad_send(&now);
 	}
 }
-K_THREAD_DEFINE(xinput_tid, 1024, xinput_thread, NULL, NULL, NULL, 6, 0, 3000);
+/* Started by main() once USB is up. */
+K_THREAD_DEFINE(pad_tid, 2048, pad_thread, NULL, NULL, NULL, 6, 0, K_TICKS_FOREVER);
 
 /* Once per second, log each connected controller's report rate (instead of per-report logging). */
 static void stats_thread(void *a, void *b, void *c)
@@ -488,8 +401,10 @@ static void stats_thread(void *a, void *b, void *c)
 					itv = info.le.interval;
 					lat = info.le.latency;
 				}
-				LOG_INF("%c: %u rep/s  int=%u lat=%u  btn %04x", ctrls[i].role,
-					ctrls[i].rx, itv, lat, ctrls[i].last_buttons);
+				const struct half *h = half_for(&ctrls[i]);
+				LOG_INF("%c: %u rep/s  int=%u lat=%u  btn %04x  grip %u%s", ctrls[i].role,
+					ctrls[i].rx, itv, lat, ctrls[i].last_buttons, h ? h->grip : 0,
+					h && h->grip_down ? " DOWN" : "");
 				ctrls[i].rx = 0;
 			}
 		}
@@ -505,10 +420,14 @@ int main(void)
 	int err = bt_enable(NULL);
 	if (err) { return 0; }
 
-	/* The XInput vendor class and the CDC console both register at compile time (USBD_DEFINE_CFG_DATA
-	 * + the cdc-acm-console snippet); usb_enable composes them. The device enumerates as an Xbox-360
-	 * pad (045E:028E) plus a serial port. */
-	usb_enable(NULL);           /* now that HFCLK is available */
+	gpio_pin_configure_dt(&led, GPIO_OUTPUT_INACTIVE);
+	enum usb_mode mode = mode_load();
+	led_show(mode);
+	err = usb_pad_start(mode);   /* now that HFCLK is available */
+	if (err) {
+		LOG_ERR("USB start %d", err);
+	}
+	k_thread_start(pad_tid);
 	k_sleep(K_SECONDS(1));      /* let the host enumerate /dev/ttyACM */
 	LOG_INF("Frame central up");
 	enable_llpm_mode();

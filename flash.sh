@@ -14,7 +14,7 @@ UF2="${1:-$HERE/framepad.uf2}"
 [ -f "$UF2" ] || { echo "no .uf2 found (pass one as \$1, or download framepad.uf2 from Releases)"; exit 1; }
 
 # 1200-baud touch on the running firmware's CDC port to drop it into the bootloader.
-PORT=$(python3 -c "from serial.tools import list_ports; print(next((p.device for p in list_ports.comports() if p.vid in (0x2fe3,0x045e)),''))" 2>/dev/null || true)
+PORT=$(python3 -c "from serial.tools import list_ports; print(next((p.device for p in list_ports.comports() if p.vid in (0x2fe3,0x045e,0x2e8a)),''))" 2>/dev/null || true)
 if [ -n "$PORT" ]; then
   echo "1200-baud touch on $PORT ..."
   python3 -c "import serial; serial.Serial('$PORT',1200).close()" 2>/dev/null || true
